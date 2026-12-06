@@ -273,6 +273,33 @@ def safe_get(data: Any, *keys, default="N/A"):
     return data if data != "" else default
 
 
+_ISO_MINUTES_RE = re.compile(r"^PT(?:(\d+)M)?(?:([\d.]+)S)?$")
+
+
+def _did_not_play(minutes: Any) -> bool:
+    """True when a minutes value means zero playing time.
+
+    The live CDN reports ISO-8601 durations ("PT00M00.00S"); the stats API
+    uses "MM:SS". Both forms (and empty values) are handled.
+    """
+    if not minutes or minutes == "N/A":
+        return True
+    text = str(minutes).strip()
+    m = _ISO_MINUTES_RE.match(text)
+    if m:
+        return float(m.group(1) or 0) == 0 and float(m.group(2) or 0) == 0
+    if ":" in text:
+        mins, _, secs = text.partition(":")
+        try:
+            return float(mins or 0) == 0 and float(secs or 0) == 0
+        except ValueError:
+            return False
+    try:
+        return float(text) == 0
+    except ValueError:
+        return False
+
+
 def format_stat(value: Any, is_percentage: bool = False) -> str:
     if value is None or value == "":
         return "N/A"
@@ -983,16 +1010,28 @@ async def get_box_score(game_id: str) -> list[TextContent]:
                     if stats == "N/A":
                         continue
                     minutes = safe_get(stats, "minutes", default="0:00")
-                    if not minutes or minutes == "0:00":
+                    if _did_not_play(minutes):
                         continue
                     players_list.append({
                         "name": safe_get(player, "name", default="Unknown"),
+                        "person_id": safe_get(player, "personId", default=None),
                         "minutes": minutes,
                         "pts": safe_get(stats, "points", default=0),
                         "reb": safe_get(stats, "reboundsTotal", default=0),
+                        "oreb": safe_get(stats, "reboundsOffensive", default=0),
+                        "dreb": safe_get(stats, "reboundsDefensive", default=0),
                         "ast": safe_get(stats, "assists", default=0),
                         "stl": safe_get(stats, "steals", default=0),
                         "blk": safe_get(stats, "blocks", default=0),
+                        "tov": safe_get(stats, "turnovers", default=0),
+                        "fgm": safe_get(stats, "fieldGoalsMade", default=0),
+                        "fga": safe_get(stats, "fieldGoalsAttempted", default=0),
+                        "fg3m": safe_get(stats, "threePointersMade", default=0),
+                        "fg3a": safe_get(stats, "threePointersAttempted", default=0),
+                        "ftm": safe_get(stats, "freeThrowsMade", default=0),
+                        "fta": safe_get(stats, "freeThrowsAttempted", default=0),
+                        "pf": safe_get(stats, "foulsPersonal", default=0),
+                        "plus_minus": safe_get(stats, "plusMinusPoints", default=0),
                     })
                 box_data["teams"][team_name] = players_list
             return text, box_data
@@ -1179,9 +1218,18 @@ async def _player_game_log(pid: str, name: str, season: str) -> tuple[str, dict]
         except ValueError:
             return fb
 
+    # Box-score columns playergamelog returns per game, looked up by header name.
+    extra_cols = [
+        ("Game_ID", "game_id"), ("STL", "stl"), ("BLK", "blk"), ("TOV", "tov"),
+        ("FGM", "fgm"), ("FGA", "fga"), ("FG3M", "fg3m"), ("FG3A", "fg3a"),
+        ("FTM", "ftm"), ("FTA", "fta"), ("OREB", "oreb"), ("DREB", "dreb"),
+        ("PF", "pf"), ("PLUS_MINUS", "plus_minus"),
+    ]
+    extra_idx = [(key, _idx(col, None)) for col, key in extra_cols]
+
     game_list = []
     for g in games[:10]:
-        game_list.append({
+        game = {
             "date": safe_get(g, _idx("GAME_DATE", 2)),
             "matchup": safe_get(g, _idx("MATCHUP", 3)),
             "result": safe_get(g, _idx("WL", 4)),
@@ -1189,7 +1237,11 @@ async def _player_game_log(pid: str, name: str, season: str) -> tuple[str, dict]
             "reb": safe_get(g, _idx("REB", 18)),
             "ast": safe_get(g, _idx("AST", 19)),
             "min": safe_get(g, _idx("MIN", 5)),
-        })
+        }
+        for key, i in extra_idx:
+            if i is not None:
+                game[key] = safe_get(g, i)
+        game_list.append(game)
     text = f"{name} last {min(len(games), 10)} games ({season}): avg {sum(_safe_float(g.get('pts')) for g in game_list) / len(game_list):.1f} PPG"
     return text, {"player_id": int(pid), "name": name, "season": season, "stat_type": "game_log", "total_games": len(games), "games": game_list}
 
@@ -1759,45 +1811,49 @@ async def get_play_by_play(game_id: str, start_period: int = 1, end_period: int 
         gid = game_id.strip()
         if not gid:
             raise ValueError("Please provide a game_id.")
-        params = {"GameID": gid, "StartPeriod": start_period, "EndPeriod": end_period}
-        url = f"{NBA_STATS_API}/playbyplayv2"
-        data = await fetch_nba_data(url, params=params)
+        # stats.nba.com/playbyplayv2 was retired by the NBA and now returns an
+        # empty body. Use the live CDN feed (works for completed games too),
+        # falling back to stats.nba.com/playbyplayv3. Both share an "actions" schema.
+        source = "live"
+        data = await fetch_nba_data(f"{NBA_LIVE_API}/playbyplay/playbyplay_{gid}.json")
+        actions = safe_get(data, "game", "actions", default=[]) if data else []
+        if not actions or actions == "N/A":
+            source = "stats_api_v3"
+            params = {"GameID": gid, "StartPeriod": start_period, "EndPeriod": end_period}
+            data = await fetch_nba_data(f"{NBA_STATS_API}/playbyplayv3", params=params)
+            actions = safe_get(data, "game", "actions", default=[]) if data else []
         if not data:
             return "Error fetching play-by-play.", None
-        result_sets = safe_get(data, "resultSets", default=[])
-        pbp = next((rs for rs in result_sets if safe_get(rs, "name") == "PlayByPlay"), None)
-        if not pbp:
+        if not actions or actions == "N/A":
             return f"No play-by-play data for game {gid}.", None
-        headers = safe_get(pbp, "headers", default=[])
-        plays = safe_get(pbp, "rowSet", default=[])
+
+        plays = [
+            a for a in actions
+            if start_period <= (_to_int(safe_get(a, "period", default=0)) or 0) <= end_period
+        ]
         if not plays:
-            return f"No plays for game {gid}.", None
-
-        def _idx(col, fb):
-            try:
-                return headers.index(col)
-            except ValueError:
-                return fb
-
-        pi = _idx("PERIOD", 4)
-        ti = _idx("PCTIMESTRING", 6)
-        hdi = _idx("HOMEDESCRIPTION", 7)
-        vdi = _idx("VISITORDESCRIPTION", 9)
-        sci = _idx("SCORE", 10)
+            return f"No plays for game {gid} in periods {start_period}-{end_period}.", None
 
         play_list = []
         for play in plays[:25]:
-            desc = safe_get(play, hdi, default="") or safe_get(play, vdi, default="")
+            desc = safe_get(play, "description", default="")
             if not desc or desc == "N/A":
                 continue
+            home = safe_get(play, "scoreHome", default="")
+            away = safe_get(play, "scoreAway", default="")
             play_list.append({
-                "period": safe_get(play, pi, default=""),
-                "time": safe_get(play, ti, default=""),
+                "period": safe_get(play, "period", default=""),
+                "time": safe_get(play, "clock", default=""),
                 "description": desc,
-                "score": safe_get(play, sci, default=""),
+                "score": f"{away} - {home}" if home != "" and away != "" else "",
+                "score_away": away,
+                "score_home": home,
+                "action_type": safe_get(play, "actionType", default=""),
+                "team": safe_get(play, "teamTricode", default=""),
+                "person_id": safe_get(play, "personId", default=None),
             })
         text = f"Play-by-play for {gid}: {len(plays)} total plays (showing {len(play_list)})"
-        return text, {"game_id": gid, "total_plays": len(plays), "plays": play_list}
+        return text, {"game_id": gid, "source": source, "total_plays": len(plays), "plays": play_list}
     return await _tool_impl("get_play_by_play", _args, _impl)
 
 
